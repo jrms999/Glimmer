@@ -1,0 +1,321 @@
+// ---------------- manifest.json ----------------
+// Save this as manifest.json
+{
+  "manifest_version": 3,
+  "name": "Glimmer Hover Summaries",
+  "version": "0.1.0",
+  "description": "Hover over YouTube videos to see a one-sentence Glimmer summary.",
+  "permissions": ["storage", "scripting", "activeTab"],
+  "host_permissions": [
+    "*://*.youtube.com/*",
+    "*://youtube.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.youtube.com/*"],
+      "js": ["content-script.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Glimmer Hover Summaries"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
+
+
+// ---------------- background.js ----------------
+// Save this as background.js
+// Background service worker handles fetch proxying (if you need to attach API keys or avoid CORS)
+// For a simple implementation we pass-through requests from the content script to the remote backend.
+
+self.addEventListener('install', (evt) => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (evt) => {
+  clients.claim();
+});
+
+// Optional: listen for messages from content script
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type === 'GET_SUMMARY') {
+    // Example: forward request to your backend or return cached value
+    // Here we simply proxy via fetch to message.url
+    fetch(message.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: message.payload?.url, videoId: message.payload?.videoId })
+    })
+      .then(res => res.json())
+      .then(data => sendResponse({ ok: true, data }))
+      .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
+
+    // Keep the message channel open for async response
+    return true;
+  }
+});
+
+
+// ---------------- content-script.js ----------------
+// Save this as content-script.js
+// This script detects YouTube video thumbnails and <video> elements and shows a hover tooltip
+
+(() => {
+  const BACKEND_ENDPOINT = 'https://your-glimmer-backend.example.com/v1/hover_summary';
+  const HOVER_DEBOUNCE_MS = 350;
+  const CACHE_TTL_MS = 1000 * 60 * 60 * 24; // 24h cache
+
+  // Simple in-memory cache with localStorage fallback
+  const cacheKey = (id) => `glimmer_cache_${id}`;
+
+  function getCached(id) {
+    try {
+      const raw = localStorage.getItem(cacheKey(id));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (Date.now() - parsed.ts > CACHE_TTL_MS) {
+        localStorage.removeItem(cacheKey(id));
+        return null;
+      }
+      return parsed.value;
+    } catch (e) { return null; }
+  }
+
+  function setCached(id, value) {
+    try {
+      localStorage.setItem(cacheKey(id), JSON.stringify({ ts: Date.now(), value }));
+    } catch (e) { /* ignore */ }
+  }
+
+  // Create a tooltip element
+  function makeTooltip() {
+    const el = document.createElement('div');
+    el.id = 'glimmer-hover-tooltip';
+    el.style.position = 'absolute';
+    el.style.zIndex = 2147483647; // very high
+    el.style.maxWidth = '380px';
+    el.style.padding = '8px 10px';
+    el.style.fontSize = '13px';
+    el.style.lineHeight = '1.2';
+    el.style.borderRadius = '8px';
+    el.style.boxShadow = '0 6px 18px rgba(0,0,0,0.25)';
+    el.style.background = 'rgba(0,0,0,0.85)';
+    el.style.color = 'white';
+    el.style.pointerEvents = 'none';
+    el.style.transition = 'opacity 120ms ease';
+    el.style.opacity = '0';
+    el.style.backdropFilter = 'blur(4px)';
+    document.body.appendChild(el);
+    return el;
+  }
+
+  const tooltip = makeTooltip();
+  let hoverTimer = null;
+  let currentTarget = null;
+
+  function showTooltipFor(target, text) {
+    if (!target || !text) return;
+    const rect = target.getBoundingClientRect();
+    tooltip.textContent = text;
+    const top = window.scrollY + rect.top - tooltip.offsetHeight - 12;
+    const left = window.scrollX + rect.left + (rect.width - tooltip.offsetWidth) / 2;
+    tooltip.style.top = `${Math.max(8, top)}px`;
+    tooltip.style.left = `${Math.max(8, left)}px`;
+    tooltip.style.opacity = '1';
+  }
+
+  function hideTooltip() {
+    tooltip.style.opacity = '0';
+  }
+
+  // Utility: extract YouTube video id from URL or element
+  function extractVideoId(url) {
+    try {
+      const u = new URL(url, location.href);
+      if (u.hostname.includes('youtu.be')) {
+        return u.pathname.slice(1);
+      }
+      if (u.searchParams.has('v')) return u.searchParams.get('v');
+      // maybe a player embed path
+      const match = u.pathname.match(//embed\/(.+)/);
+      if (match) return match[1];
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  // Build the summarization request; this could be a simple POST to your backend
+  async function fetchSummary(videoId, url) {
+    if (!videoId && !url) return null;
+    const cacheId = videoId || url;
+    const cached = getCached(cacheId);
+    if (cached) return cached;
+
+    // Prefer using chrome.runtime to let background proxy if necessary
+    if (chrome?.runtime?.sendMessage) {
+      try {
+        const response = await new Promise((resolve) => {
+          chrome.runtime.sendMessage({ type: 'GET_SUMMARY', url: BACKEND_ENDPOINT, payload: { videoId, url } }, resolve);
+        });
+        if (response?.ok && response?.data) {
+          setCached(cacheId, response.data);
+          return response.data;
+        }
+      } catch (e) {
+        // fallback
+      }
+    }
+
+    // Direct fetch fallback (works if backend CORS allows it)
+    try {
+      const res = await fetch(BACKEND_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ videoId, url })
+      });
+      if (!res.ok) throw new Error('non-200 from backend');
+      const data = await res.json();
+      setCached(cacheId, data);
+      return data;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  // Handler invoked when pointer hovers over element we care about
+  async function onHover(target) {
+    currentTarget = target;
+    // attempt to find a video id from target or nearest anchor
+    const a = target.closest('a') || target;
+    const href = a?.href || target.dataset?.videoId || null;
+    const vid = extractVideoId(href) || (target.dataset && target.dataset.videoId) || null;
+    const requestUrl = href || window.location.href;
+
+    // show loading text quickly
+    showTooltipFor(target, 'Glimmer: checking...');
+
+    const result = await fetchSummary(vid, requestUrl);
+    if (!result) {
+      showTooltipFor(target, 'Glimmer: summary unavailable');
+      setTimeout(hideTooltip, 2000);
+      return;
+    }
+
+    // assume backend returns { summary: 'One-sentence summary', source: 'BBC', confidence: 0.92 }
+    const text = result.summary || result.one_sentence_summary || result.text || JSON.stringify(result);
+    const short = text.length > 240 ? text.slice(0, 237) + '...' : text;
+    showTooltipFor(target, `${short} — ${result.source || ''}`);
+  }
+
+  // Observe thumbnail links and the video player area
+  function attachHoverListeners() {
+    // YouTube uses many different thumbnail/link wrappers. We'll bind to any visible anchor that points to a youtube watch URL
+    const selectors = [
+      'a#thumbnail',
+      'ytd-thumbnail a',
+      'a[href*="/watch?"]',
+      'a[href*="youtu.be/"]',
+      'ytd-video-renderer',
+      'ytd-grid-video-renderer',
+      'ytd-compact-video-renderer'
+    ];
+
+    const elements = document.querySelectorAll(selectors.join(','));
+    elements.forEach(el => {
+      if (el.__glimmer_bound) return;
+      el.__glimmer_bound = true;
+
+      el.addEventListener('pointerenter', ev => {
+        if (hoverTimer) clearTimeout(hoverTimer);
+        hoverTimer = setTimeout(() => onHover(el), HOVER_DEBOUNCE_MS);
+      });
+
+      el.addEventListener('pointerleave', ev => {
+        if (hoverTimer) clearTimeout(hoverTimer);
+        hoverTimer = null;
+        hideTooltip();
+      });
+    });
+  }
+
+  // MutationObserver to catch dynamically added thumbnails
+  const mo = new MutationObserver((mutations) => {
+    attachHoverListeners();
+  });
+
+  mo.observe(document.body, { childList: true, subtree: true });
+
+  // Initial attach
+  attachHoverListeners();
+
+  // Clean up on unload
+  window.addEventListener('beforeunload', () => {
+    mo.disconnect();
+  });
+
+})();
+
+
+// ---------------- popup.html ----------------
+// Save this as popup.html (a very small options popup)
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Glimmer</title>
+    <style>
+      body { font-family: system-ui, Arial; padding: 12px; width: 300px; }
+      label { display:block; margin: 8px 0; }
+      button { margin-top: 12px; }
+    </style>
+  </head>
+  <body>
+    <h3>Glimmer Hover Summaries</h3>
+    <label>
+      <input type="checkbox" id="enable" /> Enable hover summaries
+    </label>
+    <label>
+      Backend URL
+      <input id="backend" type="text" style="width:100%" />
+    </label>
+    <button id="save">Save</button>
+
+    <script>
+      document.addEventListener('DOMContentLoaded', async () => {
+        const enable = document.getElementById('enable');
+        const backend = document.getElementById('backend');
+        const save = document.getElementById('save');
+
+        const stored = await chrome.storage.local.get(['enabled', 'backend']);
+        enable.checked = stored.enabled !== false; // default true
+        backend.value = stored.backend || 'https://your-glimmer-backend.example.com/v1/hover_summary';
+
+        save.addEventListener('click', async () => {
+          await chrome.storage.local.set({ enabled: enable.checked, backend: backend.value });
+          window.close();
+        });
+      });
+    </script>
+  </body>
+</html>
+
+
+// ---------------- icons ----------------
+// Add icons/icon16.png, icons/icon48.png, icons/icon128.png to your extension folder.
+
+// ---------------- Notes ----------------
+// 1) Replace BACKEND_ENDPOINT in content-script.js with your real backend. Alternatively enhance the background.js to attach an API key so the content script doesn't need to include secrets.
+// 2) The extension uses a basic localStorage cache keyed by video id or URL. You can extend caching to use chrome.storage.local for sync and more space.
+// 3) Ensure your backend supports CORS for direct fetch, or rely on the background service worker proxy (chrome.runtime.sendMessage -> background fetch) to avoid CORS in the content script.
+// 4) Respect YouTube and publisher terms. If you plan to transcribe or download video content, ensure you have rights to do so.
+
+// ---------------- End of files ----------------
