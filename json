@@ -1,0 +1,12 @@
+{
+  "id": "uuid",
+  "cluster_id": "uuid",
+  "title": "...",
+  "canonical_text": "...",
+  "one_sentence_summary": "...",
+  "source": "BBC",
+  "source_url": "...",
+  "published_at": "2025-08-07T12:34:00Z",
+  "confidence_score": 0.87,
+  "tags": ["politics","uk"]
+}
