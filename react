@@ -1,0 +1,9 @@
+// React-style pseudo
+useEffect(() => {
+  fetch('/v1/glimpses?limit=6').then(setQueue);
+}, []);
+
+function onShowCard(index) {
+  // ensure queue[index+1] is preloaded
+  preloadImage(queue[index+1]?.imageUrl);
+}
